@@ -63,7 +63,7 @@ int main(int argC, const char* args[])
     }
 
     // Start listening to any client
-    if( listen(socketFd, 0) == -1 ) {
+    if( listen(socketFd, SOMAXCONN) == -1 ) {
         printf("The socket could not listen: %s\n", strerror(errno));
         
         close(socketFd);
@@ -91,32 +91,34 @@ int main(int argC, const char* args[])
         // Now that we've established a connection with a client, we're ready to receive data
         printf("Currently listening to the client %s:%u.\n", clientIp, clientPort);
        
-        char buffer[1500];
-        ssize_t bytesReceived;
-        ssize_t bytesSent;
+        char req[1500], res[1500];
+        ssize_t bytesReceived, bytesSent;
+        size_t totalBytesReceived = 0, totalBytesSent = 0;
         ssize_t len;
 
-        while( (bytesReceived = recv(clientSocketFd, buffer, sizeof(buffer), 0)) > 0 ) {
+        while( (bytesReceived = recv(clientSocketFd, &req[totalBytesReceived], sizeof(req) - totalBytesReceived, 0)) > 0 ) {
+            totalBytesReceived += (size_t) bytesReceived;
+
+            if( req[totalBytesReceived - 1] != '\n' )
+                continue;
+
             // When sent from console, '\n' is actually received, we replace it with '\0' and make a string out of it!
-            if( buffer[bytesReceived - 1] == '\n' )
-                buffer[--bytesReceived] = '\0';
-            else
-                buffer[bytesReceived] = '\0';
+            req[--totalBytesReceived] = '\0';
             
-            if( bytesReceived > 0 )
-                printf("%s:%u wrote: %s\n", clientIp, clientPort, buffer);
+            printf("\033[31;1;4m%s:%u\033[0;31;1m:\033[0m %s\n", clientIp, clientPort, req);
 
-            if( strcmp(buffer, "stop") == 0 ) {
-                len = snprintf(buffer, sizeof(buffer), "%s:%u: Have a good night then!\n", ip, port);
+            if( strcmp(req, "stop") == 0 ) {
+                len = snprintf(res, sizeof(res), "\033[94;1;4m%s:%u\033[0;94;1m:\033[0m Have a good night then!\n", ip, port);
+                
                 if( len++ > 0 ) {
-                    bytesSent = 0;
+                    while( (bytesSent = send(clientSocketFd, &res[totalBytesSent], (size_t) len - totalBytesSent, 0)) > 0 ) {
+                        totalBytesSent += (size_t) bytesSent;
 
-                    while( len > 0 && (bytesSent = send(clientSocketFd, &buffer[bytesSent], (size_t) len, 0)) < len ) {
-                        if( bytesSent == -1 )
+                        if( totalBytesSent == (size_t) len ) 
                             break;
-
-                        len -= bytesSent;
                     }
+
+                    totalBytesSent = 0;
 
                     if( bytesSent == -1 )
                         printf("Could not send message to client %s:%u, %s", clientIp, clientPort, strerror(errno));    
@@ -127,26 +129,32 @@ int main(int argC, const char* args[])
                     continue;
                 }
 
-                printf("The connection with %s:%u was cut short... ready for other clients\n", clientIp, clientPort);                
-                break;
-            }
+                printf("The connection with %s:%u was cut short... ready for other clients\n", clientIp, clientPort);
+            } else {
+                // Since HTTP(S) servers are required to respond back, I'll keep this as a placeholderV
+                char msg[1024];
+                if( !fgets(msg, sizeof(msg), stdin) )
+                    continue;
 
-            // Since HTTP(S) servers are required to respond back, I'll keep this as a placeholder
-            len = snprintf(buffer, sizeof(buffer), "%s:%u: I hear you, tell me more\n", ip, port);
+                len = snprintf(res, sizeof(res), "\033[94;1;4m%s:%u\033[0;94;1m:\033[0m %s\n", ip, port, msg);
 
-            if( len++ > 0 ) {
-                bytesSent = 0;
-                
-                while( len > 0 && (bytesSent = send(clientSocketFd, &buffer[bytesSent], (size_t) len, 0)) < len ) {
+                if( len++ > 0 ) {                
+                    while( (bytesSent = send(clientSocketFd, &res[totalBytesSent], (size_t) len - totalBytesSent, 0)) > 0 ) {
+                        totalBytesSent += (size_t) bytesSent;
+
+                        if( totalBytesSent == (size_t) len ) 
+                            break;
+                    }
+
+                    totalBytesSent = 0;
+
                     if( bytesSent == -1 )
-                        break;
-
-                    len -= bytesSent;
+                        printf("Could not send message to client %s:%u, %s", clientIp, clientPort, strerror(errno));    
                 }
-
-                if( bytesSent == -1 )
-                    printf("Could not send message to client %s:%u, %s", clientIp, clientPort, strerror(errno));    
             }
+
+            totalBytesReceived = 0;
+            memset(req, 0, sizeof(req));            
         }
 
         if( bytesReceived == -1 )
