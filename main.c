@@ -35,15 +35,15 @@ struct ClientData {
 
 int COLOR = 0x02;
 
-void ClientCleanup(int eventPollFd, struct ClientData** clientDataPtr)
+void ClientCleanup(int eventPollFd, struct ClientData** dataPtr)
 {
-    const struct ClientData* clientData = *clientDataPtr;
+    const struct ClientData* data = *dataPtr;
 
-    if( epoll_ctl(eventPollFd, EPOLL_CTL_DEL, clientData->socketFd, nullptr) == - 1 ) 
-        printf("Could not unregister an event for the client \033[38;5;%d;1;4m%s:%u\033[0;38;5;%d;1m:\033[0m %s\n", clientData->color, clientData->ip, clientData->port, clientData->color, strerror(errno));
+    if( epoll_ctl(eventPollFd, EPOLL_CTL_DEL, data->socketFd, nullptr) == - 1 ) 
+        printf("Could not unregister an event for the client \033[38;5;%d;1;4m%s:%u\033[0;38;5;%d;1m:\033[0m %s\n", data->color, data->ip, data->port, data->color, strerror(errno));
 
-    close(clientData->socketFd);
-    FREE_N_NULL(*clientDataPtr);
+    close(data->socketFd);
+    FREE_N_NULL(*dataPtr);
 }
 
 int main(int argC, const char* args[])
@@ -79,7 +79,7 @@ int main(int argC, const char* args[])
         return EXIT_FAILURE;
     }
 
-    int socketFd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK /* LINUX: possible to set to NON-BLOCKING here */, 0);
+    const int socketFd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK /* LINUX: possible to set to NON-BLOCKING here */, 0);
 
     if( socketFd == -1 ) {
         printf("Could not create a socket: %s\n", strerror(errno));
@@ -129,7 +129,7 @@ int main(int argC, const char* args[])
 
     // Now that we are ready to accept connections, let's create an event poll instance, and
     //  register our first event
-    int eventPollFd = epoll_create1(0);
+    const int eventPollFd = epoll_create1(0);
 
     if( eventPollFd == - 1 ) {
         printf("Could not create an event poll: %s\n", strerror(errno));
@@ -150,7 +150,8 @@ int main(int argC, const char* args[])
 
     struct epoll_event events[MAX_EVENTS];
     int eventsCount;
-    
+
+    char msg[1024];
 
     // Waiting for any occuring events
     while( true ) {
@@ -207,7 +208,8 @@ int main(int argC, const char* args[])
                 };
 
                 if( epoll_ctl(eventPollFd, EPOLL_CTL_ADD, clientSocketFd, &event) == -1 ) {
-                    printf("Could not register an event for the client \033[38;5;%d;1;4m%s:%u\033[0;38;5;%d;1m:\033[0m %s\n", clientData->color, clientData->ip, clientData->port, clientData->color, strerror(errno));
+                    printf("Could not register an event for the client \033[38;5;%d;1;4m%s:%u\033[0;38;5;%d;1m:\033[0m %s\n", clientData->color, clientData->ip, clientData->port,
+                            clientData->color, strerror(errno));
                     close(clientSocketFd);
                     FREE_N_NULL(clientData);
 
@@ -226,7 +228,8 @@ int main(int argC, const char* args[])
 
                 if( firedEvent & EPOLLIN ) {
                     while( true ) {
-                        clientData->bytesReceived = recv(clientData->socketFd, &clientData->req[clientData->totalBytesReceived], sizeof(clientData->req) - clientData->totalBytesReceived, 0);
+                        clientData->bytesReceived = recv(clientData->socketFd, &clientData->req[clientData->totalBytesReceived], sizeof(clientData->req)
+                                - clientData->totalBytesReceived, 0);
 
                         if( clientData->bytesReceived == -1 ) {
                             if( errno == EINTR )
@@ -235,7 +238,8 @@ int main(int argC, const char* args[])
                             if( errno == EAGAIN || errno == EWOULDBLOCK ) 
                                 break;
 
-                            printf("Could not read a message from the client \033[38;5;%d;1;4m%s:%u\033[0;38;5;%d;1m:\033[0m %s\n", clientData->color, clientData->ip, clientData->port, clientData->color, strerror(errno));
+                            printf("Could not read a message from the client \033[38;5;%d;1;4m%s:%u\033[0;38;5;%d;1m:\033[0m %s\n", clientData->color, clientData->ip,
+                                    clientData->port, clientData->color, strerror(errno));
                             
                             ClientCleanup(eventPollFd, &clientData); 
                             break;
@@ -253,17 +257,17 @@ int main(int argC, const char* args[])
 
                         // When sent from console, '\n' is actually received, we replace it with '\0' and make a string out of it!
                         clientData->req[--clientData->totalBytesReceived] = '\0';
-                       
+                        
                         printf("\033[38;5;%d;1;4m%s:%u\033[0;38;5;%d;1m:\033[0m %s\n", clientData->color, clientData->ip, clientData->port, clientData->color, clientData->req);
                         
                         clientData->totalBytesReceived = 0;
                         memset(clientData->req, 0, sizeof(clientData->req));
-
-                        char msg[1024];
+                
                         if( !fgets(msg, sizeof(msg), stdin) )
                             break;
 
-                        if( (clientData->sentLen = snprintf(clientData->res, sizeof(clientData->res), "\033[31;1;4m%s:%u\033[0;31;1m:\033[0m %s\n", ip, port, msg)) >= (ssize_t) sizeof(clientData->res) )
+                        if( (clientData->sentLen = snprintf(clientData->res, sizeof(clientData->res), "\033[31;1;4m%s:%u\033[0;31;1m:\033[0m %s\n", ip, port, msg))
+                                >= (ssize_t) sizeof(clientData->res) )
                             clientData->sentLen = sizeof(clientData->res) - 1;                      
 
                         if( clientData->sentLen++ > 0 ) {            
@@ -274,7 +278,8 @@ int main(int argC, const char* args[])
                             };
 
                             if( epoll_ctl(eventPollFd, EPOLL_CTL_MOD, clientData->socketFd, &event) == - 1 )
-                                printf("Could not register an event for the client \033[38;5;%d;1;4m%s:%u\033[0;38;5;%d;1m:\033[0m %s\n", clientData->color, clientData->ip, clientData->port, clientData->color, strerror(errno));
+                                printf("Could not register an event for the client \033[38;5;%d;1;4m%s:%u\033[0;38;5;%d;1m:\033[0m %s\n", clientData->color, clientData->ip,
+                                        clientData->port, clientData->color, strerror(errno));
                     
                         }
 
@@ -286,7 +291,8 @@ int main(int argC, const char* args[])
                     if( firedEvent & EPOLLOUT ) {
                         // Since HTTP(S) servers are required to respond back, I'll keep this as a placeholder
                         while( true ) {
-                            clientData->bytesSent = send(clientData->socketFd, &clientData->res[clientData->totalBytesSent], (size_t) clientData->sentLen - clientData->totalBytesSent, 0);
+                            clientData->bytesSent = send(clientData->socketFd, &clientData->res[clientData->totalBytesSent], (size_t) clientData->sentLen
+                                    - clientData->totalBytesSent, 0);
 
                             if( clientData->bytesSent == -1 ) {
                                 if( errno == EINTR )
@@ -295,7 +301,8 @@ int main(int argC, const char* args[])
                                 if( errno == EAGAIN || errno == EWOULDBLOCK ) 
                                     break;
                                 
-                                printf("Could not send a message to the client \033[38;5;%d;1;4m%s:%u\033[0;38;5;%d;1m:\033[0m %s\n", clientData->color, clientData->ip, clientData->port, clientData->color, strerror(errno));    
+                                printf("Could not send a message to the client \033[38;5;%d;1;4m%s:%u\033[0;38;5;%d;1m:\033[0m %s\n", clientData->color, clientData->ip,
+                                        clientData->port, clientData->color, strerror(errno));    
                                 
                                 ClientCleanup(eventPollFd, &clientData);                                
                                 break;
@@ -313,7 +320,8 @@ int main(int argC, const char* args[])
                             };
 
                             if( epoll_ctl(eventPollFd, EPOLL_CTL_MOD, clientData->socketFd, &event) == - 1 )
-                                printf("Could not register an event for the client \033[38;5;%d;1;4m%s:%u\033[0;38;5;%d;1m:\033[0m %s\n", clientData->color, clientData->ip, clientData->port, clientData->color, strerror(errno));
+                                printf("Could not register an event for the client \033[38;5;%d;1;4m%s:%u\033[0;38;5;%d;1m:\033[0m %s\n", clientData->color, clientData->ip,
+                                        clientData->port, clientData->color, strerror(errno));
                             
                             clientData->totalBytesSent = 0;
                             break;
@@ -326,40 +334,7 @@ int main(int argC, const char* args[])
             }
         }
     }       
-/*
-        while( true ) {
 
-            if( strcmp(req, "stop") == 0 ) {
-                len = snprintf(res, sizeof(res), "\033[31;1;4m%s:%u\033[0;31;1m:\033[0m Have a good night then!\n", ip, port);
-                
-                if( len++ > 0 ) {
-                    while( (bytesSent = send(clientSocketFd, &res[totalBytesSent], (size_t) len - totalBytesSent, 0)) > 0 ) {
-                        totalBytesSent += (size_t) bytesSent;
-
-                        if( totalBytesSent == (size_t) len ) 
-                            break;
-                    }
-
-                    totalBytesSent = 0;
-
-                    if( bytesSent == -1 )
-                        printf("Could not send message to client %s:%u, %s\n", clientIp, clientPort, strerror(errno));    
-                }
-                
-                if( shutdown(clientSocketFd, SHUT_WR) == -1 ) {
-                    printf("Could not shutdown connection with client %s:%u: %s\n", clientIp, clientPort, strerror(errno));
-                    continue;
-                }
-
-                printf("The connection with %s:%u was cut short... ready for other clients\n", clientIp, clientPort);
-            } else {
-            }
-
-        }
-
-
-    }
-*/
     close(eventPollFd);
     close(socketFd);
 
