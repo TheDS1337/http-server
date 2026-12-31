@@ -16,6 +16,12 @@
 #define REQ_BUFFER_SIZE 1500
 #define RES_BUFFER_SIZE 1500
 
+#define HTTP_HEADER_TO_BODY_SEP_STR "\r\n\r\n"
+#define HTTP_HEADER_TO_BODY_SEP_LEN 4
+
+#define HTTP_HEADER_CNTLEN_STR "content-length: "
+#define HTTP_HEADER_CNTLEN_LEN 16
+
 struct ServerData {
     int socketFd;
 };
@@ -123,11 +129,17 @@ int main(int argC, const char* args[])
                 if( firedEvent & EPOLLIN )
                 {
                     ReadBytesFromClient(eventPollFd, &clientData);
-                   
+ 
+                    if( !clientData )
+                        continue;
+
+                    const char* body = "Hello world";
                     if( (clientData->sentLen = snprintf(clientData->res, sizeof(clientData->res),
-                                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n \
-                                    Content-Length: 18\r\nConnection: close\r\n\r\n \
-                                    Hello world")) >= (ssize_t) sizeof(clientData->res) )
+                                    "HTTP/1.1 200 OK\r\n"
+                                    "Content-Type: text/html\r\n"
+                                    "Content-Length: %zu\r\n"
+                                    "\r\n%s", strlen(body), body))
+                            >= (ssize_t) sizeof(clientData->res) )
                         clientData->sentLen = sizeof(clientData->res) - 1;                      
 
                     // Data read, now notify epoll about a possible sending event
@@ -144,6 +156,9 @@ int main(int argC, const char* args[])
                 if( firedEvent & EPOLLOUT ) {
                     WriteBytesToClient(eventPollFd, &clientData, &event);
                     
+                    if( !clientData )
+                        continue;
+
                     if( epoll_ctl(eventPollFd, EPOLL_CTL_MOD, clientData->socketFd, &event) == - 1 )
                         printf("Could not register an event for the client \033[38;5;%d;1;4m%s:%u\033[0;38;5;%d;1m:\033[0m %s\n", clientData->color, clientData->ip,
                                 clientData->port, clientData->color, strerror(errno));
@@ -173,28 +188,13 @@ struct ServerData CreateServer(const char* ip, uint16_t port)
         exit(EXIT_FAILURE);
     }
 
-    const int socketFd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK /* LINUX: possible to set to NON-BLOCKING here */, 0);
+    const int socketFd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
 
     if( socketFd == -1 ) {
         printf("Could not create a socket: %s\n", strerror(errno));
         exit(EXIT_FAILURE);
     }
 
-    // Sockets are blocking by default, the main thread would sleep and wait for clients/data
-    // Using fcntl, we can change them to NON-BLOCKING so that if no client connect/data received, 
-    //  we'll get an errno instead
-/*  NOT NEEDED FOR LINUX, USEFULL FOR OTHER UNIX SYSTEMS
-    int flags = fcntl(socketFd, F_GETFL);
-
-    if( flags == -1 ) {
-        printf("Could not get socket flags: %s\n", strerror(errno));
-        return EXIT_FAILURE;
-    }
-
-    flags |= O_NONBLOCK;
-
-    fcntl(socketFd, F_SETFL, flags);
-*/
     const struct sockaddr_in address = {
         .sin_family = AF_INET,
         .sin_addr = v4Address,
@@ -227,11 +227,12 @@ struct ServerData CreateServer(const char* ip, uint16_t port)
 void AcceptClients(const int serverSocketFd, const int eventPollFd, struct epoll_event* event)
 {
     struct sockaddr_in clientAddress;
-    socklen_t clientAddressLen = sizeof(clientAddress);
+    socklen_t clientAddressLen;
     
     int clientSocketFd;
 
     while( true ) {
+        clientAddressLen = sizeof(clientAddress);
         clientSocketFd = accept4(serverSocketFd, (struct sockaddr*) &clientAddress, &clientAddressLen,
             SOCK_NONBLOCK /* Clients do not inherit NONBLOCK by default, so we use accept4 instead to set it */);
 
@@ -306,21 +307,22 @@ void ReadBytesFromClient(const int eventPollFd, struct ClientData** clientDataPt
 
         clientData->totalBytesReceived += (size_t) clientData->bytesReceived;
 
-        if( clientData->reqBodyLength == -1 ) {
-            char* headerEnd = memmem(&clientData->req[clientData->totalBytesReceived - 4], sizeof(clientData->req)
-                    - clientData->totalBytesReceived + 4, "\r\n\r\n", 4);
+        if( clientData->totalBytesReceived > HTTP_HEADER_TO_BODY_SEP_LEN && clientData->reqBodyLength == -1 ) {
+            char* headerEnd = memmem(clientData->req, clientData->totalBytesReceived, HTTP_HEADER_TO_BODY_SEP_STR, HTTP_HEADER_TO_BODY_SEP_LEN);
 
             if( headerEnd ) {
                 // Header found, read Content-Length and continue
                 *headerEnd = '\0';
-                headerEnd += 4;
+                headerEnd += HTTP_HEADER_TO_BODY_SEP_LEN;
                 
-                const char* contentLength = strstr(clientData->req, "Content-Length: ");
+                const char* contentLength = strcasestr(clientData->req, HTTP_HEADER_CNTLEN_STR);
                 
-                if( !contentLength )
-                    break;
+                if( !contentLength ) {
+                    clientData->reqBodyLength = 0;
+                    continue;
+                }
 
-                clientData->reqBodyLength = strtol(&contentLength[16], nullptr, 10);
+                clientData->reqBodyLength = strtol(&contentLength[HTTP_HEADER_CNTLEN_LEN], nullptr, 10);
                 
                 if( clientData->reqBodyLength > (ssize_t) sizeof(clientData->req) ) {
                     clientData->reqBodyLength = -1;
