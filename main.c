@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/epoll.h>
+#include <assert.h>
 
 #define FREE_N_NULL(x) { free(x); x = nullptr; }
 
@@ -21,6 +22,22 @@
 
 #define HTTP_HEADER_CNTLEN_STR "content-length: "
 #define HTTP_HEADER_CNTLEN_LEN 16
+
+#define HTTP_HEADER_TRANSENC_STR "transfer-encoding: "
+#define HTTP_HEADER_TRANSENC_LEN 19
+
+enum ReadResult {
+    ReadResult_Error = -1,
+    ReadResult_Closed,
+    ReadResult_Incomplete,
+    ReadResult_Complete
+};
+
+enum WriteResult {
+    WriteResult_Error = -1,
+    WriteResult_Incomplete,
+    WriteResult_Complete
+};
 
 struct ServerData {
     int socketFd;
@@ -37,19 +54,19 @@ struct ClientData {
     size_t totalBytesReceived;
     size_t totalBytesSent;
     ssize_t reqBodyLength;
-    ssize_t sentLen;
+    ssize_t resLength;
     int color;
 };
 
 struct ServerData CreateServer(const char* ip, uint16_t port);
 void AcceptClients(const int serverSocketFd, const int eventPollFd, struct epoll_event* event);
-void ReadBytesFromClient(const int eventPollFd, struct ClientData** clientDataPtr);
-void WriteBytesToClient(const int eventPollFd, struct ClientData** clientDataPtr, struct epoll_event* event);
+enum ReadResult ReadBytesFromClient(struct ClientData* clientData);
+enum WriteResult WriteBytesToClient(struct ClientData* clientData);
+void ParseHTTPRequest(struct ClientData* clientData, bool *reqHasBody);
+void PrepareHTTPResponse(struct ClientData* clientData);
 void ClientCleanup(int eventPollFd, struct ClientData** dataPtr);
 
-
 int COLOR = 0x02;
-
 
 int main(int argC, const char* args[])
 {
@@ -128,43 +145,38 @@ int main(int argC, const char* args[])
 
                 if( firedEvent & EPOLLIN )
                 {
-                    ReadBytesFromClient(eventPollFd, &clientData);
- 
-                    if( !clientData )
-                        continue;
+                    switch( ReadBytesFromClient(clientData) ) {
+                        case ReadResult_Incomplete:
+                            break;
+                        case ReadResult_Complete:
+                            // Request finished, only now I can interpretate it and respond                   
+                            PrepareHTTPResponse(clientData);
 
-                    const char* body = "Hello world";
-                    if( (clientData->sentLen = snprintf(clientData->res, sizeof(clientData->res),
-                                    "HTTP/1.1 200 OK\r\n"
-                                    "Content-Type: text/html\r\n"
-                                    "Content-Length: %zu\r\n"
-                                    "\r\n%s", strlen(body), body))
-                            >= (ssize_t) sizeof(clientData->res) )
-                        clientData->sentLen = sizeof(clientData->res) - 1;                      
+                            // Data read, now notify epoll about a possible sending event
+                            event = (struct epoll_event) {
+                                .events = EPOLLOUT,
+                                .data = { .ptr = clientData }
+                            };
 
-                    // Data read, now notify epoll about a possible sending event
-                    event = (struct epoll_event) {
-                        .events = EPOLLIN | EPOLLOUT,
-                        .data = { .ptr = clientData }
+                            if( epoll_ctl(eventPollFd, EPOLL_CTL_MOD, clientData->socketFd, &event) == - 1 )
+                                printf("Could not register an event for the client \033[38;5;%d;1;4m%s:%u\033[0;38;5;%d;1m:\033[0m %s\n", clientData->color,
+                                        clientData->ip, clientData->port, clientData->color, strerror(errno));
+                            break;
+                        default:
+                            ClientCleanup(eventPollFd, &clientData);
                     };
-
-                    if( epoll_ctl(eventPollFd, EPOLL_CTL_MOD, clientData->socketFd, &event) == - 1 )
-                        printf("Could not register an event for the client \033[38;5;%d;1;4m%s:%u\033[0;38;5;%d;1m:\033[0m %s\n", clientData->color, clientData->ip,
-                                clientData->port, clientData->color, strerror(errno));
                 }
 
                 if( firedEvent & EPOLLOUT ) {
-                    WriteBytesToClient(eventPollFd, &clientData, &event);
-                    
-                    if( !clientData )
-                        continue;
-
-                    if( epoll_ctl(eventPollFd, EPOLL_CTL_MOD, clientData->socketFd, &event) == - 1 )
-                        printf("Could not register an event for the client \033[38;5;%d;1;4m%s:%u\033[0;38;5;%d;1m:\033[0m %s\n", clientData->color, clientData->ip,
-                                clientData->port, clientData->color, strerror(errno));
+                    switch( WriteBytesToClient(clientData) ) {
+                        case WriteResult_Incomplete:
+                            break;
+                        default:
+                            ClientCleanup(eventPollFd, &clientData);
+                    }
                 }
 
-                if( firedEvent & (EPOLLHUP|EPOLLERR) ) 
+                if( firedEvent & (EPOLLHUP|EPOLLERR|EPOLLRDHUP) ) 
                     ClientCleanup(eventPollFd, &clientData);                                
             }
         }
@@ -265,8 +277,8 @@ void AcceptClients(const int serverSocketFd, const int eventPollFd, struct epoll
         event->data.ptr = clientData;
 
         if( epoll_ctl(eventPollFd, EPOLL_CTL_ADD, clientSocketFd, event) == -1 ) {
-            printf("Could not register an event for the client \033[38;5;%d;1;4m%s:%u\033[0;38;5;%d;1m:\033[0m %s\n", clientData->color, clientData->ip, clientData->port,
-                    clientData->color, strerror(errno));
+            printf("Could not register an event for the client \033[38;5;%d;1;4m%s:%u\033[0;38;5;%d;1m:\033[0m %s\n", clientData->color,
+                    clientData->ip, clientData->port, clientData->color, strerror(errno));
             close(clientSocketFd);
             FREE_N_NULL(clientData);
 
@@ -274,14 +286,13 @@ void AcceptClients(const int serverSocketFd, const int eventPollFd, struct epoll
         }
 
         // Now that we've established a connection with a client, we're ready to receive data
-        printf("Connected with the client \033[38;5;%d;1;4m%s:%u\033[0;38;5;%d;1m.\033[0m\n", clientData->color, clientData->ip, clientData->port, clientData->color);
+        printf("Connected with the client \033[38;5;%d;1;4m%s:%u\033[0;38;5;%d;1m.\033[0m\n", clientData->color, clientData->ip, clientData->port,
+                clientData->color);
     }
 }
 
-void ReadBytesFromClient(const int eventPollFd, struct ClientData** clientDataPtr)
-{
-    struct ClientData* clientData = *clientDataPtr;
-    
+enum ReadResult ReadBytesFromClient(struct ClientData* clientData)
+{    
     while( true ) {
         clientData->bytesReceived = recv(clientData->socketFd, &clientData->req[clientData->totalBytesReceived], sizeof(clientData->req)
                 - clientData->totalBytesReceived, 0);
@@ -291,123 +302,148 @@ void ReadBytesFromClient(const int eventPollFd, struct ClientData** clientDataPt
                 continue;
 
             if( errno == EAGAIN || errno == EWOULDBLOCK ) 
-                break;
+                return ReadResult_Incomplete;
 
             printf("Could not read a message from the client \033[38;5;%d;1;4m%s:%u\033[0;38;5;%d;1m:\033[0m %s\n", clientData->color, clientData->ip,
-                    clientData->port, clientData->color, strerror(errno));
-            
-            ClientCleanup(eventPollFd, clientDataPtr); 
-            break;
+                    clientData->port, clientData->color, strerror(errno));            
+            return ReadResult_Error;
         } else if( clientData->bytesReceived == 0 ) {
-            printf("Client %s:%u cut the connection.\n", clientData->ip, clientData->port);
-            
-            ClientCleanup(eventPollFd, clientDataPtr);                  
-            break;
+            printf("Client %s:%u cut the connection.\n", clientData->ip, clientData->port);     
+            return ReadResult_Closed;
         }
 
         clientData->totalBytesReceived += (size_t) clientData->bytesReceived;
 
-        if( clientData->totalBytesReceived > HTTP_HEADER_TO_BODY_SEP_LEN && clientData->reqBodyLength == -1 ) {
-            char* headerEnd = memmem(clientData->req, clientData->totalBytesReceived, HTTP_HEADER_TO_BODY_SEP_STR, HTTP_HEADER_TO_BODY_SEP_LEN);
+        if( clientData->reqBodyLength == -1 ) {
+            // Reading req type, headers etc...
+            bool reqHasBody;
+            ParseHTTPRequest(clientData, &reqHasBody);
 
-            if( headerEnd ) {
-                // Header found, read Content-Length and continue
-                *headerEnd = '\0';
-                headerEnd += HTTP_HEADER_TO_BODY_SEP_LEN;
-                
-                const char* contentLength = strcasestr(clientData->req, HTTP_HEADER_CNTLEN_STR);
-                
-                if( !contentLength ) {
-                    clientData->reqBodyLength = 0;
-                    continue;
-                }
-
-                clientData->reqBodyLength = strtol(&contentLength[HTTP_HEADER_CNTLEN_LEN], nullptr, 10);
-                
-                if( clientData->reqBodyLength > (ssize_t) sizeof(clientData->req) ) {
-                    clientData->reqBodyLength = -1;
-                    clientData->totalBytesReceived = 0;
-                
-                    memset(clientData->req, 0, sizeof(clientData->req));
-                    break;
-                }
-
-                size_t bytesToCopy = (size_t) (&clientData->req[clientData->totalBytesReceived] - headerEnd);
-
-                if( bytesToCopy > 0 ) {
-                    memmove(clientData->req, headerEnd, bytesToCopy); 
-
-                    clientData->totalBytesReceived = bytesToCopy;
-                    memset(&clientData->req[bytesToCopy], 0, sizeof(clientData->req) - bytesToCopy);
-                }
-
+            // Some HTTP requests (like GET for example) do not necessairly have a body, stop reading further
+            if( !reqHasBody )
+                break;
+        } else {
+            // Reading from the body (if it exists)
+            if( clientData->totalBytesReceived < (size_t) clientData->reqBodyLength )
                 continue;
-            }
+
+            printf("\033[38;5;%d;1;4m%s:%u\033[0;38;5;%d;1m:\033[0m %s\n", clientData->color, clientData->ip, clientData->port, clientData->color, clientData->req);
+            
+            // Header read, now we read the rest of the request
+            clientData->reqBodyLength = -1;
+            clientData->totalBytesReceived = 0;
+
+            memset(clientData->req, 0, sizeof(clientData->req));        
+            break;
         }
-
-        if( clientData->totalBytesReceived < (size_t) clientData->reqBodyLength )
-            continue;
-
-        // Header read, now we read the rest of the request
-        clientData->reqBodyLength = -1;
-        clientData->totalBytesReceived = 0;
-        
-        printf("\033[38;5;%d;1;4m%s:%u\033[0;38;5;%d;1m:\033[0m %s\n", clientData->color, clientData->ip, clientData->port, clientData->color, clientData->req);
-        
-        memset(clientData->req, 0, sizeof(clientData->req));
-        
-        break;
     }
-}    
 
-void WriteBytesToClient(const int eventPollFd, struct ClientData** clientDataPtr, struct epoll_event* event)
+    return ReadResult_Complete;
+}
+
+enum WriteResult WriteBytesToClient(struct ClientData* clientData)
 {
-    struct ClientData* clientData = *clientDataPtr;
-
-    if( !clientData )
-        return;
-
-    // Since HTTP(S) servers are required to respond back, I'll keep this as a placeholder
     while( true ) {
-        clientData->bytesSent = send(clientData->socketFd, &clientData->res[clientData->totalBytesSent], (size_t) clientData->sentLen
-                - clientData->totalBytesSent, 0);
+        clientData->bytesSent = send(clientData->socketFd, &clientData->res[clientData->totalBytesSent], (size_t) clientData->resLength
+                - clientData->totalBytesSent, MSG_NOSIGNAL);
 
         if( clientData->bytesSent == -1 ) {
             if( errno == EINTR )
                 continue;
 
             if( errno == EAGAIN || errno == EWOULDBLOCK ) 
-                break;
-            
+                return WriteResult_Incomplete;
+
             printf("Could not send a message to the client \033[38;5;%d;1;4m%s:%u\033[0;38;5;%d;1m:\033[0m %s\n", clientData->color, clientData->ip,
                     clientData->port, clientData->color, strerror(errno));    
-            
-            ClientCleanup(eventPollFd, clientDataPtr);                                
-            break;
-        }
+                                            
+            return WriteResult_Error;
+        } else if( clientData->bytesSent == 0 )
+            return WriteResult_Error;
 
         clientData->totalBytesSent += (size_t) clientData->bytesSent;
 
-        if( clientData->totalBytesSent < (size_t) clientData->sentLen ) 
+        if( clientData->totalBytesSent < (size_t) clientData->resLength ) 
             continue;
         
-        clientData->totalBytesSent = 0;
-
-        // Data sent, now notify epoll about a possible receiving event
-        event->events = EPOLLIN;
-        event->data.ptr = clientData;
-        
+        clientData->totalBytesSent = 0;        
         break;
     }
+
+    return WriteResult_Complete;
+}
+
+void ParseHTTPRequest(struct ClientData* clientData, bool *reqHasBody)
+{
+    char* bodySeparator = memmem(clientData->req, clientData->totalBytesReceived, HTTP_HEADER_TO_BODY_SEP_STR, HTTP_HEADER_TO_BODY_SEP_LEN);
+    
+    if( !bodySeparator )
+        return;
+
+    assert(reqHasBody);
+
+    // Headers fully transmitted
+    
+    *reqHasBody = false;
+    *bodySeparator = '\0';
+    
+    const char* contentLength = strcasestr(clientData->req, HTTP_HEADER_CNTLEN_STR);
+    const char* transferEncoding = strcasestr(clientData->req, HTTP_HEADER_TRANSENC_STR);
+    
+    if( contentLength ) {
+        clientData->reqBodyLength = strtol(&contentLength[HTTP_HEADER_CNTLEN_LEN], nullptr, 10);
+
+        if( clientData->reqBodyLength == 0 )
+            return;
+
+        // In case we read extra bytes from the body, move these bytes to the beginning of the req buffer and empty the rest,
+        //      we'll read the body into req starting from here.
+
+        bodySeparator += HTTP_HEADER_TO_BODY_SEP_LEN;
+        size_t bytesToCopy = (size_t) (&clientData->req[clientData->totalBytesReceived] - bodySeparator);
+
+        if( bytesToCopy > 0 ) {
+            memmove(clientData->req, bodySeparator, bytesToCopy);
+            memset(&clientData->req[bytesToCopy], 0, sizeof(clientData->req) - bytesToCopy);
+
+            clientData->totalBytesReceived = bytesToCopy;
+        }
+
+        *reqHasBody = true;
+    } else if( transferEncoding ) {
+        // Todo: Add support for transfer-encoding
+        // *reqHasBody = true;
+    }
+}
+
+void PrepareHTTPResponse(struct ClientData* clientData)
+{
+    const char* body = "Hello world";
+
+    if( (clientData->resLength = snprintf(clientData->res, sizeof(clientData->res),
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: text/html\r\n"
+                    "Content-Length: %zu\r\n"
+                    "Connection: close"
+                    HTTP_HEADER_TO_BODY_SEP_STR
+                    "%s", strlen(body), body))
+            >= (ssize_t) sizeof(clientData->res) )
+        clientData->resLength = sizeof(clientData->res) - 1;   
 }
 
 void ClientCleanup(int eventPollFd, struct ClientData** dataPtr)
 {
+    if( !dataPtr )
+        return;
+
     const struct ClientData* data = *dataPtr;
 
-    if( epoll_ctl(eventPollFd, EPOLL_CTL_DEL, data->socketFd, nullptr) == - 1 ) 
-        printf("Could not unregister an event for the client \033[38;5;%d;1;4m%s:%u\033[0;38;5;%d;1m:\033[0m %s\n", data->color, data->ip, data->port, data->color, strerror(errno));
+    if( data ) {
+        if( epoll_ctl(eventPollFd, EPOLL_CTL_DEL, data->socketFd, nullptr) == - 1 ) 
+            printf("Could not unregister an event for the client \033[38;5;%d;1;4m%s:%u\033[0;38;5;%d;1m:\033[0m %s\n", data->color, data->ip, data->port,
+                    data->color, strerror(errno));
 
-    close(data->socketFd);
-    FREE_N_NULL(*dataPtr);
+        close(data->socketFd);
+        FREE_N_NULL(*dataPtr);
+    }
 }
