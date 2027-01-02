@@ -20,11 +20,11 @@
 #define HTTP_HEADER_TO_BODY_SEP_STR "\r\n\r\n"
 #define HTTP_HEADER_TO_BODY_SEP_LEN 4
 
-#define HTTP_HEADER_CNTLEN_STR "content-length: "
-#define HTTP_HEADER_CNTLEN_LEN 16
+#define HTTP_HEADER_CNTLEN_STR "\r\ncontent-length: "
+#define HTTP_HEADER_CNTLEN_LEN 18
 
-#define HTTP_HEADER_TRANSENC_STR "transfer-encoding: "
-#define HTTP_HEADER_TRANSENC_LEN 19
+#define HTTP_HEADER_TRANSENC_STR "\r\ntransfer-encoding: "
+#define HTTP_HEADER_TRANSENC_LEN 21
 
 enum ReadResult {
     ReadResult_Error = -1,
@@ -37,6 +37,18 @@ enum WriteResult {
     WriteResult_Error = -1,
     WriteResult_Incomplete,
     WriteResult_Complete
+};
+
+enum ParseResult {
+    ParseResult_Error = -1,
+    ParseResult_Incomplete,
+    ParseResult_NoBody,
+    ParseResult_Body
+};
+
+enum FormatResult {
+    FormatResult_Error = -1,
+    FormatResult_Success
 };
 
 struct ServerData {
@@ -62,9 +74,8 @@ struct ServerData CreateServer(const char* ip, uint16_t port);
 void AcceptClients(const int serverSocketFd, const int eventPollFd, struct epoll_event* event);
 enum ReadResult ReadBytesFromClient(struct ClientData* clientData);
 enum WriteResult WriteBytesToClient(struct ClientData* clientData);
-void ParseHTTPRequest(struct ClientData* clientData, bool *reqHasBody);
-void PrepareHTTPResponse(struct ClientData* clientData);
-void ClientCleanup(int eventPollFd, struct ClientData** dataPtr);
+enum ParseResult ParseHTTPRequest(char* req, size_t reqMaxLength, ssize_t* reqBodyLength, size_t* totalBytesReceived);
+enum FormatResult FormatHTTPResponse(char* res, size_t resMaxLength, ssize_t* resLength);
 
 int COLOR = 0x02;
 
@@ -76,30 +87,54 @@ int main(int argC, const char* args[])
     };
 
     char socketAddress[INET_ADDRSTRLEN /* IP + \0 */ + 1 /* COLON */ + 5 /* PORT */];
-    snprintf(socketAddress, sizeof(socketAddress), "%s", args[1]);
+    if( snprintf(socketAddress, sizeof(socketAddress), "%s", args[1]) >= (ssize_t) sizeof(socketAddress) ) {
+        printf("Not enough memory allocated for holding the address.\n");
+        return EXIT_FAILURE;
+    }
      
     // Extract the ip and port from the longer socket address
     char* colon = strchr(socketAddress, ':');
 
     if( !colon ) {
-        printf("Incorrect host:port format");
+        printf("Incorrect host:port format.\n");
         return EXIT_FAILURE;
     }
 
     *colon++ = '\0';
 
     const char* ip = socketAddress;
-    const uint16_t port = (uint16_t) atoi(colon);
-   
-    const struct ServerData serverData = CreateServer(ip, port); 
+
+    char* end;
+    const ssize_t port = strtol(colon, &end, 10);
+
+    // Super large values or didn't convert somehow (for example if there's no digit at all)
+    errno = 0;
+    if( errno == ERANGE || end == colon || *end != '\0' ) {
+        printf("Incorrect port number: %s.\n", colon);
+        return EXIT_FAILURE;
+    }
+
+    if( port < 0 ) {
+        printf("The port cannot be negative.\n");
+        return EXIT_FAILURE;
+    }
+
+    if( port > UINT16_MAX ) {
+        printf("Too big of a port number.\n");
+        return EXIT_FAILURE;
+    }
+
+    const struct ServerData serverData = CreateServer(ip, (uint16_t) port); 
     const int socketFd = serverData.socketFd;
 
     // Now that we are ready to accept connections, let's create an event poll instance, and
     //  register our first event
-    const int eventPollFd = epoll_create1(0);
+    const int eventPollFd = epoll_create1(EPOLL_CLOEXEC);
 
     if( eventPollFd == - 1 ) {
         printf("Could not create an event poll: %s\n", strerror(errno));
+        
+        close(socketFd);
         return EXIT_FAILURE;
     }
 
@@ -111,6 +146,9 @@ int main(int argC, const char* args[])
 
     if( epoll_ctl(eventPollFd, EPOLL_CTL_ADD, socketFd, &event) == -1 ) {
         printf("Could not register an event for the server: %s\n", strerror(errno));
+        
+        close(eventPollFd);
+        close(socketFd);
         return EXIT_FAILURE;
     }
 
@@ -142,6 +180,7 @@ int main(int argC, const char* args[])
                 // Exchange of data with one of the clients
                 const uint32_t firedEvent = events[e].events;
                 struct ClientData* clientData = (struct ClientData*) socketData;
+                bool shouldCleanup = false;
 
                 if( firedEvent & EPOLLIN )
                 {
@@ -150,34 +189,55 @@ int main(int argC, const char* args[])
                             break;
                         case ReadResult_Complete:
                             // Request finished, only now I can interpretate it and respond                   
-                            PrepareHTTPResponse(clientData);
+                            if( FormatHTTPResponse(clientData->res, sizeof(clientData->res), &clientData->resLength) == FormatResult_Success ) {
+                                // Data read, now notify epoll about a possible sending event
+                                event = (struct epoll_event) {
+                                    .events = EPOLLOUT,
+                                    .data = { .ptr = clientData }
+                                };
 
-                            // Data read, now notify epoll about a possible sending event
-                            event = (struct epoll_event) {
-                                .events = EPOLLOUT,
-                                .data = { .ptr = clientData }
-                            };
+                                if( epoll_ctl(eventPollFd, EPOLL_CTL_MOD, clientData->socketFd, &event) == - 1 ) {
+                                    printf("Could not register an event for the client \033[38;5;%d;1;4m%s:%u\033[0;38;5;%d;1m:\033[0m %s\n", clientData->color,
+                                            clientData->ip, clientData->port, clientData->color, strerror(errno));
+                                    shouldCleanup = true;
+                                } else {
+                                    clientData->reqBodyLength = -1;
+                                    clientData->totalBytesReceived = 0;
 
-                            if( epoll_ctl(eventPollFd, EPOLL_CTL_MOD, clientData->socketFd, &event) == - 1 )
-                                printf("Could not register an event for the client \033[38;5;%d;1;4m%s:%u\033[0;38;5;%d;1m:\033[0m %s\n", clientData->color,
-                                        clientData->ip, clientData->port, clientData->color, strerror(errno));
+                                    memset(clientData->req, 0, sizeof(clientData->req));
+                                }
+                            } else {
+                                printf("Unexpected formatting error while preparing a response for the client \033[38;5;%d;1;4m%s:%u\033[0;38;5;%d;1m:\033[0m\n", clientData->color,
+                                            clientData->ip, clientData->port, clientData->color);
+                                shouldCleanup = true;
+                            }
+
                             break;
                         default:
-                            ClientCleanup(eventPollFd, &clientData);
+                            shouldCleanup = true;
                     };
                 }
-
-                if( firedEvent & EPOLLOUT ) {
+                
+                if( !shouldCleanup && firedEvent & EPOLLOUT ) {
                     switch( WriteBytesToClient(clientData) ) {
                         case WriteResult_Incomplete:
                             break;
                         default:
-                            ClientCleanup(eventPollFd, &clientData);
+                            shouldCleanup = true;
                     }
                 }
+                
+                if( firedEvent & (EPOLLHUP|EPOLLERR) ) 
+                    shouldCleanup = true;
 
-                if( firedEvent & (EPOLLHUP|EPOLLERR|EPOLLRDHUP) ) 
-                    ClientCleanup(eventPollFd, &clientData);                                
+                if( shouldCleanup ) {
+                    if( epoll_ctl(eventPollFd, EPOLL_CTL_DEL, clientData->socketFd, nullptr) == - 1 ) 
+                        printf("Could not unregister an event for the client \033[38;5;%d;1;4m%s:%u\033[0;38;5;%d;1m:\033[0m %s\n", clientData->color,
+                                clientData->ip, clientData->port, clientData->color, strerror(errno));
+
+                    close(clientData->socketFd);
+                    FREE_N_NULL(clientData);
+                }
             }
         }
     }       
@@ -267,8 +327,15 @@ void AcceptClients(const int serverSocketFd, const int eventPollFd, struct epoll
             continue;
         }
 
+        if( !inet_ntop(AF_INET, &clientAddress.sin_addr, clientData->ip, sizeof(clientData->ip)) ) {
+            printf("Could not get the ip address of a client: %s\n", strerror(errno));
+
+            close(clientSocketFd);
+            FREE_N_NULL(clientData);
+            continue;
+        }
+
         clientData->socketFd = clientSocketFd;
-        inet_ntop(AF_INET, &clientAddress.sin_addr, clientData->ip, sizeof(clientData->ip));
         clientData->port = ntohs(clientAddress.sin_port);
         clientData->reqBodyLength = -1;
         clientData->color = COLOR++;
@@ -292,10 +359,14 @@ void AcceptClients(const int serverSocketFd, const int eventPollFd, struct epoll
 }
 
 enum ReadResult ReadBytesFromClient(struct ClientData* clientData)
-{    
+{
     while( true ) {
-        clientData->bytesReceived = recv(clientData->socketFd, &clientData->req[clientData->totalBytesReceived], sizeof(clientData->req)
-                - clientData->totalBytesReceived, 0);
+        size_t availableSpace = sizeof(clientData->req) - clientData->totalBytesReceived;
+
+        if( availableSpace == 0 )
+            return ReadResult_Error;
+
+        clientData->bytesReceived = recv(clientData->socketFd, &clientData->req[clientData->totalBytesReceived], availableSpace, 0);
 
         if( clientData->bytesReceived == -1 ) {
             if( errno == EINTR )
@@ -316,24 +387,25 @@ enum ReadResult ReadBytesFromClient(struct ClientData* clientData)
 
         if( clientData->reqBodyLength == -1 ) {
             // Reading req type, headers etc...
-            bool reqHasBody;
-            ParseHTTPRequest(clientData, &reqHasBody);
-
             // Some HTTP requests (like GET for example) do not necessairly have a body, stop reading further
-            if( !reqHasBody )
-                break;
+            switch( ParseHTTPRequest(clientData->req, sizeof(clientData->req), &clientData->reqBodyLength, &clientData->totalBytesReceived) ) {
+                case ParseResult_Error:
+                    return ReadResult_Error;
+                case ParseResult_Incomplete:
+                    break;
+                case ParseResult_NoBody:
+                    return ReadResult_Complete;
+
+                case ParseResult_Body:
+                    if( clientData->totalBytesReceived == (size_t) clientData->reqBodyLength )
+                        return ReadResult_Complete;
+            }
         } else {
             // Reading from the body (if it exists)
             if( clientData->totalBytesReceived < (size_t) clientData->reqBodyLength )
                 continue;
 
-            printf("\033[38;5;%d;1;4m%s:%u\033[0;38;5;%d;1m:\033[0m %s\n", clientData->color, clientData->ip, clientData->port, clientData->color, clientData->req);
-            
-            // Header read, now we read the rest of the request
-            clientData->reqBodyLength = -1;
-            clientData->totalBytesReceived = 0;
-
-            memset(clientData->req, 0, sizeof(clientData->req));        
+            printf("\033[38;5;%d;1;4m%s:%u\033[0;38;5;%d;1m:\033[0m %s\n", clientData->color, clientData->ip, clientData->port, clientData->color, clientData->req);   
             break;
         }
     }
@@ -373,77 +445,73 @@ enum WriteResult WriteBytesToClient(struct ClientData* clientData)
     return WriteResult_Complete;
 }
 
-void ParseHTTPRequest(struct ClientData* clientData, bool *reqHasBody)
+enum ParseResult ParseHTTPRequest(char* req, size_t reqMaxLength, ssize_t* reqBodyLength, size_t* totalBytesReceived)
 {
-    char* bodySeparator = memmem(clientData->req, clientData->totalBytesReceived, HTTP_HEADER_TO_BODY_SEP_STR, HTTP_HEADER_TO_BODY_SEP_LEN);
+    char* bodySeparator = memmem(req, *totalBytesReceived, HTTP_HEADER_TO_BODY_SEP_STR, HTTP_HEADER_TO_BODY_SEP_LEN);
     
     if( !bodySeparator )
-        return;
-
-    assert(reqHasBody);
+        return ParseResult_Incomplete;
 
     // Headers fully transmitted
-    
-    *reqHasBody = false;
     *bodySeparator = '\0';
     
-    const char* contentLength = strcasestr(clientData->req, HTTP_HEADER_CNTLEN_STR);
-    const char* transferEncoding = strcasestr(clientData->req, HTTP_HEADER_TRANSENC_STR);
+    const char* contentLength = strcasestr(req, HTTP_HEADER_CNTLEN_STR);
+    const char* transferEncoding = strcasestr(req, HTTP_HEADER_TRANSENC_STR);
+
+    if( contentLength && transferEncoding )
+        return ParseResult_Error;
     
     if( contentLength ) {
-        clientData->reqBodyLength = strtol(&contentLength[HTTP_HEADER_CNTLEN_LEN], nullptr, 10);
+        char* end;
+        const ssize_t contentLengthInt = strtol(&contentLength[HTTP_HEADER_CNTLEN_LEN], &end, 10);
 
-        if( clientData->reqBodyLength == 0 )
-            return;
+        // Super large values or didn't convert somehow (for example if there's no digit at all)
+        errno = 0;
+        if( errno == ERANGE || end == &contentLength[HTTP_HEADER_CNTLEN_LEN] || *end != '\0' )
+            return ParseResult_Error;
+
+        // Negative number, or if there's not enough space to process the whole body, why even bother?
+        if( contentLengthInt < 0 || contentLengthInt > (ssize_t) reqMaxLength )
+            return ParseResult_Error; 
+        else if( contentLengthInt == 0 )
+            return ParseResult_NoBody;
 
         // In case we read extra bytes from the body, move these bytes to the beginning of the req buffer and empty the rest,
         //      we'll read the body into req starting from here.
 
         bodySeparator += HTTP_HEADER_TO_BODY_SEP_LEN;
-        size_t bytesToCopy = (size_t) (&clientData->req[clientData->totalBytesReceived] - bodySeparator);
+        size_t bytesToCopy = (size_t) (&req[*totalBytesReceived] - bodySeparator);
 
-        if( bytesToCopy > 0 ) {
-            memmove(clientData->req, bodySeparator, bytesToCopy);
-            memset(&clientData->req[bytesToCopy], 0, sizeof(clientData->req) - bytesToCopy);
+        if( bytesToCopy != 0 ) {
+            // If for any reason, we read more than just the body
+            if( bytesToCopy > (size_t) contentLengthInt )
+                bytesToCopy = (size_t) contentLengthInt;
 
-            clientData->totalBytesReceived = bytesToCopy;
+            memmove(req, bodySeparator, bytesToCopy);
+            memset(&req[bytesToCopy], 0, reqMaxLength - bytesToCopy);
         }
 
-        *reqHasBody = true;
+        *reqBodyLength = contentLengthInt;
+        *totalBytesReceived = bytesToCopy;
+
+        return ParseResult_Body;
     } else if( transferEncoding ) {
         // Todo: Add support for transfer-encoding
-        // *reqHasBody = true;
+        return ParseResult_Error;
     }
+
+    return ParseResult_NoBody;
 }
 
-void PrepareHTTPResponse(struct ClientData* clientData)
+enum FormatResult FormatHTTPResponse(char* res, size_t resMaxLength, ssize_t* resLength)
 {
     const char* body = "Hello world";
-
-    if( (clientData->resLength = snprintf(clientData->res, sizeof(clientData->res),
-                    "HTTP/1.1 200 OK\r\n"
-                    "Content-Type: text/html\r\n"
-                    "Content-Length: %zu\r\n"
-                    "Connection: close"
-                    HTTP_HEADER_TO_BODY_SEP_STR
-                    "%s", strlen(body), body))
-            >= (ssize_t) sizeof(clientData->res) )
-        clientData->resLength = sizeof(clientData->res) - 1;   
-}
-
-void ClientCleanup(int eventPollFd, struct ClientData** dataPtr)
-{
-    if( !dataPtr )
-        return;
-
-    const struct ClientData* data = *dataPtr;
-
-    if( data ) {
-        if( epoll_ctl(eventPollFd, EPOLL_CTL_DEL, data->socketFd, nullptr) == - 1 ) 
-            printf("Could not unregister an event for the client \033[38;5;%d;1;4m%s:%u\033[0;38;5;%d;1m:\033[0m %s\n", data->color, data->ip, data->port,
-                    data->color, strerror(errno));
-
-        close(data->socketFd);
-        FREE_N_NULL(*dataPtr);
-    }
+    const ssize_t len = snprintf(res, resMaxLength, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n"
+                        "Content-Length: %zu\r\nConnection: close%s%s", strlen(body), HTTP_HEADER_TO_BODY_SEP_STR, body);
+ 
+    if( len < 0 || (size_t) len >= resMaxLength )
+        return FormatResult_Error;
+    
+    *resLength = len;
+    return FormatResult_Success;
 }
